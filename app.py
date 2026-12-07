@@ -1,67 +1,115 @@
-"""Your app. Replace this with whatever you are building.
+"""Appointment Booker: an example app that acts for people (docs/ACTION_APPS.md).
 
-The shape never changes, whatever your app does:
+It books an appointment with one of the pretend providers in Pippa's booking
+sandbox (a hairdresser, a physio, a dentist, a vet), and cancels one:
 
-    class App:
-        manifest  -> the parsed manifest.yaml sitting next to this file
-        handle(call) -> Result
+  1. It finds the provider. A provider the person names is found in the
+     sandbox's list. Otherwise it looks for one of the right kind in the city
+     or area the person names (the `city` input), and asks "Which town or
+     area?" when they name none. A lookup carries none of the person's
+     details: the person's saved town is never used, and a `$pippa`
+     reference in a lookup would be refused (`reference_in_lookup`).
+  2. It reads the provider's free slots for that service and day.
+  3. It proposes the appointment with `call.actions.propose(...)`, with the
+     person's name and email as references. Your app never sees a person's
+     details, and they only ever leave Pippa inside a request the person
+     confirmed on Pippa's card: nothing is sent until they press Confirm.
 
-`handle` is called once per request and must return a `Result` whose `data`
-matches the `output` your manifest declares for that outcome — exactly: every
-declared field present, nothing extra, right types. The runtime checks it and
-refuses anything that does not match, which is deliberate. An app that can
-return surprise fields is an app Pippa cannot describe to a user before they
-install it.
+`ConsentNeeded` is never caught: it goes up to Pippa, which shows the card and
+runs the question again.
 
-Three things worth knowing before you start:
-
-**You get the inputs, and nothing about who asked.** No user id, no account,
-no conversation. `call.inputs` is what Pippa extracted from the message;
-besides it, `call.context` carries only the time, an id for your logs, and
-whether the person picked your app by name. This is on purpose: your app
-cannot leak what it was never given.
-
-**You keep nothing.** A fresh copy of this class is built for every call and
-thrown away afterwards. Writing to a file or a global will appear to work and
-then silently stop, because the next call may be on a different machine.
-
-**Errors are part of the design.** Raise `AgentAppError` with a `user_message`
-when you cannot answer. That message is the one a user may see; everything
-else — the exception type, the traceback — stays in the logs.
+Logic only: it uses none of Pippa's AI models.
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import re
+from datetime import date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pippa_agentapp_sdk import (
-    AgentAppError,
-    Call,
-    Manifest,
-    Result,
-    load_manifest_file,
-    validate_manifest,
-)
+from pippa_agentapp_sdk import AgentAppError, Call, Manifest, Result, load_manifest_file, validate_manifest
 
 MANIFEST_PATH = Path(__file__).with_name("manifest.yaml")
 
+#: The one service this app talks to: exactly the host under `destinations`.
+SANDBOX = "https://sandbox.getpippa.ai"
+LONDON = ZoneInfo("Europe/London")
+DAYS_AHEAD = 60
+OTHER_TIMES = 6
+#: The most of a typed town or area the app sends or repeats.
+MAX_PLACE_CHARS = 60
 
-class CannotReadDate(AgentAppError):
-    """Raised when the message did not contain a date we can work with."""
+#: What people say, and what it means in the sandbox: (provider kind, service id).
+SERVICES = {
+    "haircut": ("hairdresser", "haircut"),
+    "hair cut": ("hairdresser", "haircut"),
+    "hair": ("hairdresser", "haircut"),
+    "cut": ("hairdresser", "haircut"),
+    "trim": ("hairdresser", "haircut"),
+    "hairdresser": ("hairdresser", "haircut"),
+    "colour": ("hairdresser", "colour"),
+    "color": ("hairdresser", "colour"),
+    "hair colour": ("hairdresser", "colour"),
+    "physio": ("physio", "assessment"),
+    "physiotherapy": ("physio", "assessment"),
+    "physiotherapist": ("physio", "assessment"),
+    "assessment": ("physio", "assessment"),
+    "physio follow up": ("physio", "follow_up"),
+    "follow up": ("physio", "follow_up"),
+    "dentist": ("dentist", "check_up"),
+    "dental": ("dentist", "check_up"),
+    "check up": ("dentist", "check_up"),
+    "checkup": ("dentist", "check_up"),
+    "dental check up": ("dentist", "check_up"),
+    "hygiene": ("dentist", "hygiene"),
+    "hygienist": ("dentist", "hygiene"),
+    "vet": ("vet", "consultation"),
+    "vets": ("vet", "consultation"),
+    "veterinary": ("vet", "consultation"),
+}
+#: The words for each kind of provider, for the sentences.
+KIND_WORDS = {"hairdresser": "hairdresser", "physio": "physio", "dentist": "dentist", "vet": "vet"}
 
-    # What a user may be shown. Write it as a sentence, not an error code.
-    user_message = "I could not work out which date you meant."
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_TIME = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+_REFERENCE = re.compile(r"^[A-Z]{3}-[A-Z0-9]{5}$")
+_APOSTROPHES = ("'", chr(0x2019), chr(0x2018))
+
+
+class MissingDetail(AgentAppError):
+    """Something the appointment needs is not in the message. The sentence says what to type."""
+
+    user_message = "What is the appointment for, on which day and at what time?"
     retryable = False
 
 
+class UnknownProvider(AgentAppError):
+    user_message = "I couldn't find that provider in Pippa's booking sandbox."
+    retryable = False
+
+
+class CannotBook(AgentAppError):
+    user_message = "That provider can't take that appointment."
+    retryable = False
+
+
+class SandboxUnavailable(AgentAppError):
+    user_message = "The booking service isn't answering just now. Try again in a moment."
+    retryable = True
+
+
+def _said(error_class: type[AgentAppError], sentence: str, log: str) -> AgentAppError:
+    """An error whose `user_message` is `sentence`. `log` goes to the logs: never the person's words."""
+    error = error_class(log)
+    error.user_message = sentence
+    return error
+
+
 class App:
-    """A small, complete example: count the days until a date."""
+    """Finds, books and cancels appointments with the sandbox's pretend providers."""
 
     def __init__(self) -> None:
-        # Validated at construction, so an app whose manifest is wrong fails
-        # immediately and loudly rather than on some later call.
         self._manifest = validate_manifest(load_manifest_file(MANIFEST_PATH))
 
     @property
@@ -69,110 +117,222 @@ class App:
         return self._manifest
 
     def handle(self, call: Call) -> Result:
-        """One request in, one Result out.
+        if call.outcome_id == "appointments.cancel":
+            return self._cancel(call)
+        return self._book(call)
 
-        `call.outcome_id` says which of your manifest's outcomes was asked
-        for. With one outcome you can ignore it; with several, branch on it.
-        """
-        if call.outcome_id != "days.until":
-            raise AgentAppError(f"this app cannot do {call.outcome_id!r}")
+    # ── booking ──────────────────────────────────────────────────────────────
 
-        text = (call.inputs.get("date") or "").strip()
-        if not text:
-            # The manifest tells the extractor to send an empty string rather
-            # than guess, so this is the ordinary "they did not say" path.
-            #
-            # A missing or unreadable date (here, and in `_parse` below) is
-            # the only thing this app refuses for, which is why it never reads
-            # `call.context.explicit`, True when the person picked the app
-            # with @. That refusal is right whoever chose the app; the test
-            # that says so is in test_app.py.
-            raise CannotReadDate("no date in the message")
+    def _book(self, call: Call) -> Result:
+        service_said = _text(call.inputs.get("service"))
+        provider_said = _text(call.inputs.get("provider"))
+        where = _text(call.inputs.get("city"))[:MAX_PLACE_CHARS]
+        day = _text(call.inputs.get("date"))
+        at = _text(call.inputs.get("time"))
 
-        # `call.context.now` is the current time, supplied by the runtime
-        # rather than read from the clock. That is what makes an app testable:
-        # a test can say what "now" is.
-        today = self._today(call)
-        target = self._parse(text, today)
-        difference = (target - today).days
+        # Every input is checked before anything is looked up or asked for.
+        wanted = SERVICES.get(_fold(service_said)) if service_said else None
+        if not provider_said and not service_said:
+            raise _said(MissingDetail, "What is the appointment for? Say a haircut, a physio, a dentist or a "
+                                       "vet, or name the provider.", "no service or provider")
+        if not provider_said and wanted is None:
+            raise _said(MissingDetail, f"I can book a haircut, a physio, a dentist or a vet, not "
+                                       f"{service_said[:40]}. Which one?", "service not known")
+        if not day:
+            raise _said(MissingDetail, "Which day? Say a date, such as 2026-12-24.", "no date")
+        booking_day = self._check_day(call, day)
+        if at and not _TIME.match(at):
+            raise _said(MissingDetail, "What time? Say one such as 10:30.", "time unreadable")
+        if at and at[-2:] not in ("00", "30"):
+            raise _said(CannotBook, "Appointments here start on the hour or the half hour, such as 10:00 or "
+                                    "10:30.", "time not on a half hour")
+        if not provider_said and not where:
+            # A lookup never carries the person's details, not even their saved
+            # town: the app asks where to look.
+            raise _said(MissingDetail, "Which town or area should I look in? Say one, such as London, or name "
+                                       "the provider.", "no city or provider")
 
+        if provider_said:
+            provider = self._named_provider(call, provider_said)
+            service = _service_at(provider, service_said, wanted)
+        else:
+            kind, service_id = wanted
+            # The place the person typed, as text: nothing of theirs from Pippa.
+            nearby = self._providers(call, {"kind": kind, "city": where})
+            if not nearby:
+                return self._none_nearby(call, kind, service_id, booking_day, where)
+            provider = nearby[0]
+            service = next((s for s in provider.get("services", []) if s.get("id") == service_id), None)
+            if service is None:
+                raise SandboxUnavailable("a provider found for a service does not list it")
+
+        free = self._free_times(call, provider, service, booking_day)
+        base = {"provider": provider["name"], "service": service["name"], "date": booking_day.isoformat()}
+        when = _pretty(booking_day)
+        if not free:
+            return Result(data={**base, "status": "fully_booked", "free_times": []},
+                          narrative=(f"{provider['name']} has no free time for a {service['name'].lower()} on "
+                                     f"{when}: it is fully booked that day."))
+        if not at:
+            shown = free[:OTHER_TIMES * 2]
+            return Result(data={**base, "status": "pick_a_time", "free_times": shown},
+                          narrative=(f"{provider['name']} can fit a {service['name'].lower()} in on {when} at "
+                                     f"{_listed(shown)}. Which time would you like?"))
+        if at not in free:
+            shown = free[:OTHER_TIMES]
+            return Result(data={**base, "status": "unavailable", "free_times": shown},
+                          narrative=(f"{provider['name']} has no {service['name'].lower()} free at {at} on "
+                                     f"{when}. It has {_listed(shown)}."))
+
+        # References, not values: Pippa fills them in when the person confirms.
+        details = call.data.require("name", "email")
+        call.actions.propose(
+            "book_appointment",
+            path_params={"provider_id": provider["id"]},
+            json={"name": details["name"], "email": details["email"], "service": service["id"],
+                  "date": booking_day.isoformat(), "time": at},
+        )
         return Result(
-            data={
-                "days": abs(difference),
-                "target_date": target.isoformat(),
-                "weekday": target.strftime("%A"),
-                "already_passed": difference < 0,
-            },
-            # Optional. One plain sentence Pippa may use when it writes its
-            # reply. Say what you found, not what you did.
-            narrative=self._sentence(target, difference),
+            data={**base, "status": "waiting_for_confirm", "time": at},
+            narrative=(f"{provider['name']} has a {service['name'].lower()} free at {at} on {when}. Press "
+                       "Confirm on the card below to book it: nothing is booked until you do."),
         )
 
-    @staticmethod
-    def _today(call: Call) -> date:
-        """The user's today, not the server's.
+    def _check_day(self, call: Call, day: str) -> date:
+        if not _DATE.match(day):
+            raise _said(MissingDetail, "Which day? Say a date, such as 2026-12-24.", "date unreadable")
+        try:
+            wanted = date.fromisoformat(day)
+        except ValueError:
+            raise _said(MissingDetail, "That date does not exist. Say another, such as 2026-12-24.",
+                        "date does not exist") from None
+        today = call.context.now.astimezone(LONDON).date()
+        if wanted < today:
+            raise _said(CannotBook, "That day has already passed. Pick a day from today onwards.", "date passed")
+        if wanted > today + timedelta(days=DAYS_AHEAD):
+            raise _said(CannotBook, f"Appointments here can be booked up to {DAYS_AHEAD} days ahead. Pick an "
+                                    "earlier day.", "date too far ahead")
+        return wanted
 
-        A server in UTC and a user in Auckland disagree about what day it is
-        for twelve hours out of every twenty-four, and "how many days until"
-        is exactly the question that notices.
-        """
-        # No try/except around ZoneInfo, and that is the point: the manifest
-        # declares this input as `type: timezone`, so the runtime has already
-        # rejected anything that is not a real IANA zone before your code
-        # runs. Declaring the right type is cheaper than validating by hand,
-        # and the user gets a better error.
-        zone = call.inputs.get("timezone")
-        moment: datetime = call.context.now
-        if zone:
-            moment = moment.astimezone(ZoneInfo(zone))
-        return moment.date()
+    def _providers(self, call: Call, params: dict) -> list[dict]:
+        answer = call.http.get(f"{SANDBOX}/v1/providers", params=params)
+        if not answer.ok:
+            raise SandboxUnavailable(f"provider list answered {answer.status}")
+        return [p for p in answer.json().get("providers", []) if isinstance(p, dict) and p.get("id")]
 
-    @staticmethod
-    def _parse(text: str, today: date) -> date:
-        """Turn what the user wrote into a date.
+    def _named_provider(self, call: Call, said: str) -> dict:
+        folded = _fold(said)
+        providers = self._providers(call, {})
+        exact = [p for p in providers if folded in (_fold(p.get("name", "")), _fold(p.get("id", "")))]
+        close = exact or [p for p in providers
+                          if _contains(folded, _fold(p.get("name", ""))) or _contains(_fold(p.get("name", "")), folded)]
+        if not close:
+            raise _said(UnknownProvider, f"I couldn't find a provider called {said[:60]} in Pippa's booking "
+                                         "sandbox.", "no provider matched the name")
+        return close[0]
 
-        Deliberately small — real date parsing is its own project. Handles
-        `YYYY-MM-DD`, `25 December`, `December 25` and a bare day number.
-        """
-        cleaned = text.replace(",", " ").strip()
+    def _none_nearby(self, call: Call, kind: str, service_id: str, day: date, where: str) -> Result:
+        """No provider of that kind in the place the person named: say where there are some."""
+        elsewhere = self._providers(call, {"kind": kind})
+        named = [f"{p['name']} ({p.get('city', '?')})" for p in elsewhere]
+        service = next((s.get("name") for p in elsewhere for s in p.get("services", []) if s.get("id") == service_id),
+                       service_id.replace("_", " ").title())
+        word = KIND_WORDS.get(kind, kind)
+        if not named:
+            sentence = f"There is no {word} in Pippa's booking sandbox."
+        else:
+            sentence = (f"There is no {word} in {where} in Pippa's booking sandbox. There is "
+                        f"{_listed(named)}: name one to book it there.")
+        return Result(data={"status": "none_nearby", "service": service, "date": day.isoformat(),
+                            "other_providers": named},
+                      narrative=sentence)
 
-        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
-            try:
-                return datetime.strptime(cleaned, fmt).date()
-            except ValueError:
-                continue
+    def _free_times(self, call: Call, provider: dict, service: dict, day: date) -> list[str]:
+        answer = call.http.get(f"{SANDBOX}/v1/providers/{provider['id']}/slots",
+                               params={"date": day.isoformat(), "service": service["id"]})
+        if answer.status == 404:
+            raise _said(UnknownProvider, f"{provider['name']} is no longer in Pippa's booking sandbox.",
+                        "slots answered 404")
+        if answer.status == 422:
+            code = _code(answer)
+            if code == "bad_date":
+                raise _said(CannotBook, f"Pick a day from today up to {DAYS_AHEAD} days ahead.", "slots: bad_date")
+            raise _said(CannotBook, f"{provider['name']} can't book a {service['name'].lower()}.",
+                        f"slots refused: {code}")
+        if not answer.ok:
+            raise SandboxUnavailable(f"slots answered {answer.status}")
+        return [s for s in answer.json().get("slots", []) if isinstance(s, str)]
 
-        for fmt in ("%d %B", "%B %d", "%d %b", "%b %d"):
-            try:
-                parsed = datetime.strptime(cleaned, fmt).date()
-            except ValueError:
-                continue
-            # A bare day and month has no year. "25 December" asked in
-            # February means this year; asked in December means this year too,
-            # until it has passed, and then it means next year.
-            candidate = parsed.replace(year=today.year)
-            if candidate < today:
-                candidate = candidate.replace(year=today.year + 1)
-            return candidate
+    # ── cancelling ───────────────────────────────────────────────────────────
 
-        if cleaned.lower() == "tomorrow":
-            return today + timedelta(days=1)
-
-        raise CannotReadDate(f"could not parse {text!r} as a date")
-
-    @staticmethod
-    def _sentence(target: date, difference: int) -> str:
-        # Built by hand rather than with `%-d`, which is a GNU extension: it
-        # raises ValueError on Windows, where half of you are developing, and
-        # the failure would only show up at the last line of a working app.
-        pretty = (
-            f"{target.strftime('%A')} {target.day} "
-            f"{target.strftime('%B')} {target.year}"
+    def _cancel(self, call: Call) -> Result:
+        reference = _text(call.inputs.get("reference")).upper()
+        if not _REFERENCE.match(reference):
+            raise _said(MissingDetail, "Which appointment? Give its reference, such as CUT-7QX2M.",
+                        "no readable reference")
+        call.actions.propose("cancel_appointment", path_params={"reference": reference},
+                             json={"email": call.data.ref("email")})
+        return Result(
+            data={"status": "waiting_for_confirm", "reference": reference},
+            narrative=(f"Press Confirm on the card below to cancel appointment {reference}. The practice "
+                       "checks it against the email address it was booked with."),
         )
-        if difference == 0:
-            return f"That is today, {pretty}."
-        if difference < 0:
-            return f"{pretty} was {abs(difference)} days ago."
-        if difference == 1:
-            return f"{pretty} is tomorrow."
-        return f"There are {difference} days until {pretty}."
+
+
+# ── small helpers ─────────────────────────────────────────────────────────────
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _fold(text: str) -> str:
+    """Text for matching: lower case, no apostrophes, other punctuation as spaces, no leading "a" or "the"."""
+    text = text.casefold()
+    for mark in _APOSTROPHES:
+        text = text.replace(mark, "")
+    words = "".join(ch if ch.isalnum() else " " for ch in text).split()
+    while words and words[0] in ("a", "an", "the", "my"):
+        words = words[1:]
+    return " ".join(words)
+
+
+def _contains(haystack: str, needle: str) -> bool:
+    return bool(needle) and f" {needle} " in f" {haystack} "
+
+
+def _service_at(provider: dict, said: str, wanted: tuple[str, str] | None) -> dict:
+    """The service the person asked for, at the provider they named."""
+    services = [s for s in provider.get("services", []) if isinstance(s, dict) and s.get("id")]
+    if not services:
+        raise SandboxUnavailable("a provider lists no services")
+    if not said:
+        return services[0]
+    folded = _fold(said)
+    for service in services:
+        if folded in (_fold(service["id"]), _fold(service.get("name", ""))):
+            return service
+        if wanted is not None and wanted[1] == service["id"]:
+            return service
+    if wanted is not None and wanted[0] == provider.get("kind"):
+        return services[0]
+    offered = _listed([s.get("name", s["id"]).lower() for s in services])
+    raise _said(CannotBook, f"{provider['name']} offers {offered}, not {said[:40]}.", "service not offered there")
+
+
+def _code(answer) -> str:
+    try:
+        error = answer.json().get("error", {})
+    except (ValueError, AttributeError):
+        return ""
+    return error.get("code", "") if isinstance(error, dict) else ""
+
+
+def _pretty(day: date) -> str:
+    return f"{day.strftime('%A')} {day.day} {day.strftime('%B')}"
+
+
+def _listed(items: list[str]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " or " + items[-1]
